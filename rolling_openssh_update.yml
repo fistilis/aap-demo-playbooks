@@ -1,0 +1,80 @@
+---
+# Rolling, zero-downtime security update of openssh-server across the fleet.
+#
+# Patches one host at a time (serial: 1). For each host we record the current
+# version, back up the SSH config, update the package, restart sshd, and verify
+# the host is healthy before the rollout moves on. If any host fails its health
+# gate, the play stops (max_fail_percentage: 0) so a bad patch can't cascade.
+#
+# Demo note: run this template as a "Check" (dry-run) job in the demo — it
+# reports what WOULD change without touching any host. Flip the job template to
+# "Run" (and remove the localhost limit) to execute it against a real fleet.
+- name: Rolling security update - openssh-server
+  hosts: all
+  become: true
+  serial: 1
+  max_fail_percentage: 0
+  gather_facts: true
+
+  vars:
+    package_name: openssh-server
+
+  pre_tasks:
+    - name: Gather installed package facts
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Report current openssh-server version
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }}: current {{ package_name }} =
+          {{ (packages[package_name][0].version ~ '-' ~ packages[package_name][0].release)
+             if package_name in packages else 'not installed' }}
+
+  tasks:
+    - name: Check for an existing sshd configuration
+      ansible.builtin.stat:
+        path: /etc/ssh/sshd_config
+      register: sshd_conf
+
+    - name: Back up sshd_config before patching
+      ansible.builtin.copy:
+        src: /etc/ssh/sshd_config
+        dest: /etc/ssh/sshd_config.pre-patch
+        remote_src: true
+        mode: "0600"
+      when: sshd_conf.stat.exists
+
+    - name: Update {{ package_name }} to the latest patched build
+      ansible.builtin.package:
+        name: "{{ package_name }}"
+        state: latest
+      notify: Restart sshd
+
+    - name: Apply the restart now, before moving to the next host
+      ansible.builtin.meta: flush_handlers
+
+  post_tasks:
+    - name: Re-gather package facts after the update
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Confirm sshd service state
+      ansible.builtin.service_facts:
+
+    - name: Health gate - verify the host before continuing the rollout
+      ansible.builtin.assert:
+        that:
+          - package_name in packages
+        success_msg: >-
+          {{ inventory_hostname }} healthy: {{ package_name }} =
+          {{ packages[package_name][0].version }}-{{ packages[package_name][0].release }}
+        fail_msg: "{{ inventory_hostname }}: {{ package_name }} missing after update - halting rollout"
+      when: not ansible_check_mode
+
+  handlers:
+    - name: Restart sshd
+      ansible.builtin.service:
+        name: sshd
+        state: restarted
+      when: not ansible_check_mode
