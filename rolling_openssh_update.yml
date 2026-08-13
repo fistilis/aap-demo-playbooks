@@ -6,9 +6,11 @@
 # the host is healthy before the rollout moves on. If any host fails its health
 # gate, the play stops (max_fail_percentage: 0) so a bad patch can't cascade.
 #
-# Demo note: run this template as a "Check" (dry-run) job in the demo — it
-# reports what WOULD change without touching any host. Flip the job template to
-# "Run" (and remove the localhost limit) to execute it against a real fleet.
+# Demo note: run this template as a "Check" (dry-run) job in the demo - it
+# reports what WOULD change without touching any host, and the disruptive steps
+# (package update, sshd restart, health assert) are skipped in check mode. Flip
+# the job template to "Run" and remove the localhost limit to execute it against
+# a real fleet (target EE needs python3-dnf for the package module).
 - name: Rolling security update - openssh-server
   hosts: all
   become: true
@@ -20,16 +22,18 @@
     package_name: openssh-server
 
   pre_tasks:
-    - name: Gather installed package facts
-      ansible.builtin.package_facts:
-        manager: auto
+    - name: Record current openssh-server version
+      ansible.builtin.command: rpm -q {{ package_name }}
+      register: openssh_before
+      changed_when: false
+      failed_when: false
+      check_mode: false
 
-    - name: Report current openssh-server version
+    - name: Report current version
       ansible.builtin.debug:
         msg: >-
-          {{ inventory_hostname }}: current {{ package_name }} =
-          {{ (packages[package_name][0].version ~ '-' ~ packages[package_name][0].release)
-             if package_name in packages else 'not installed' }}
+          {{ inventory_hostname }}: {{ openssh_before.stdout
+             if openssh_before.rc == 0 else package_name ~ ' not detected on this node' }}
 
   tasks:
     - name: Check for an existing sshd configuration
@@ -43,32 +47,36 @@
         dest: /etc/ssh/sshd_config.pre-patch
         remote_src: true
         mode: "0600"
-      when: sshd_conf.stat.exists
+      when: sshd_conf.stat.exists and not ansible_check_mode
+
+    - name: "DRY RUN: report the change that would be applied"
+      ansible.builtin.debug:
+        msg: "Would update {{ package_name }} to the latest patched build on {{ inventory_hostname }}, then restart sshd"
+      when: ansible_check_mode
 
     - name: Update {{ package_name }} to the latest patched build
-      ansible.builtin.package:
+      ansible.builtin.dnf:
         name: "{{ package_name }}"
         state: latest
       notify: Restart sshd
+      when: not ansible_check_mode
 
     - name: Apply the restart now, before moving to the next host
       ansible.builtin.meta: flush_handlers
 
   post_tasks:
-    - name: Re-gather package facts after the update
-      ansible.builtin.package_facts:
-        manager: auto
+    - name: Record openssh-server version after update
+      ansible.builtin.command: rpm -q {{ package_name }}
+      register: openssh_after
+      changed_when: false
+      failed_when: false
+      check_mode: false
 
-    - name: Confirm sshd service state
-      ansible.builtin.service_facts:
-
-    - name: Health gate - verify the host before continuing the rollout
+    - name: Health gate - confirm the package is present before continuing
       ansible.builtin.assert:
         that:
-          - package_name in packages
-        success_msg: >-
-          {{ inventory_hostname }} healthy: {{ package_name }} =
-          {{ packages[package_name][0].version }}-{{ packages[package_name][0].release }}
+          - openssh_after.rc == 0
+        success_msg: "{{ inventory_hostname }} healthy: {{ openssh_after.stdout }}"
         fail_msg: "{{ inventory_hostname }}: {{ package_name }} missing after update - halting rollout"
       when: not ansible_check_mode
 
@@ -77,4 +85,3 @@
       ansible.builtin.service:
         name: sshd
         state: restarted
-      when: not ansible_check_mode
